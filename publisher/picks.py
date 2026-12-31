@@ -2,12 +2,25 @@
 
 import math
 import re
+from collections import Counter
 
 from . import db, sources
 
-LIMIT = 10
+FREE_KINDS = {"免费 VPS", "免费 AI 资讯", "免费资源"}
 HOSTING = re.compile(
-    r"(?<![a-z])vps(?![a-z])|云(?:服务器|主机|电脑)|虚拟(?:机|主机)|云端实例|免费服务器|cloud (?:server|vm|instance)|virtual private server|虚拟专用服务器",
+    r"(?<![a-z])vps(?![a-z])|云(?:服务器|主机)|轻量应用服务器|云端实例|免费服务器|cloud (?:server|vm|instance)|virtual private server|虚拟专用服务器",
+    re.IGNORECASE,
+)
+PAID = re.compile(
+    r"付费|收费|月付|年付|续费|优惠|特价|套餐|折扣|低价|促销|\d\s*(?:元|美元|美金|欧元)|[$¥￥€]\s*\d|\b(?:paid|pricing|deals?|cheapest)\b",
+    re.IGNORECASE,
+)
+HARDWARE = re.compile(
+    r"硬件|芯片|显卡|加速卡|眼镜|耳机|音箱|穿戴|玩具|一体机|终端设备|开发板|AI\s*(?:PC|手机|机器人|电脑)|(?<![a-z])(?:chips?|gpus?|glasses|hardware|robots?|accelerators?)(?![a-z])",
+    re.IGNORECASE,
+)
+AI_DEVICES = re.compile(
+    r"人形机器人|智能眼镜|(?:英伟达|NVIDIA).{0,16}(?:GPU|显卡|加速卡)|(?<![a-z])(?:NPUs?|TPUs?|Jetson)(?![a-z])",
     re.IGNORECASE,
 )
 HOW = re.compile(
@@ -82,20 +95,27 @@ def classify(item, hot):
     cap = next((label for rule, label in CAPABILITIES if rule.search(material)), "")
     free = bool(
         re.search(
-            r"免费|限免|试用|赠送|白嫖|零成本|0元|免付费|(?<![-a-z])free\b|\btrial\b",
+            r"免费|限免|试用|赠送|白嫖|零成本|(?<![\d.])0\s*元|免付费|(?<![-a-z])free\b|\btrial\b",
             material,
             re.IGNORECASE,
         )
     )
     task = bool(cap or DO.search(material))
-    if free and HOSTING.search(material) and not github:
-        return "免费 VPS", cap
-    if (
-        free
-        and re.search(r"API|接口|额度|算力|云存储|GPU", material, re.IGNORECASE)
-        and re.search(r"试用|申请|领取|注册|赠送|额度|credits|trial", material, re.IGNORECASE)
-    ):
-        return "免费资源", cap
+    ai = item["source"] in sources.OFFICIAL or sources.AI_TOPIC.search(material)
+    if not github:
+        if free and re.search(r"骗取|诈骗|骗局|陷阱|转为收费|取消试用", material):
+            return
+        if HOSTING.search(material):
+            if free:
+                return "免费 VPS", cap
+            if PAID.search(material):
+                return "收费 VPS", cap
+        if AI_DEVICES.search(material) or (ai and HARDWARE.search(material)):
+            return "AI 硬件", cap
+        if free and ai:
+            return "免费 AI 资讯", cap
+        if free and sources.RESOURCE.search(material):
+            return "免费资源", cap
     if SKILL.search(material) and task and (not github or item["excerpt"]):
         return "Skill / 插件", cap
     if HOW.search(title) and task and not github:
@@ -104,6 +124,8 @@ def classify(item, hot):
         return "GitHub 项目", cap
     if not github and TOOL.search(title) and task:
         return "实用软件", cap
+    if not github and ai and not HOW.search(material):
+        return "AI 资讯", cap
 
 
 def evaluate(item, source_count, now, activity):
@@ -120,7 +142,7 @@ def evaluate(item, source_count, now, activity):
     if not match:
         return
     kind, task = match
-    if kind in ("免费资源", "免费 VPS") and age > 7 * 86400:
+    if kind in FREE_KINDS and age > 7 * 86400:
         return
     title = item["title"]
     name = title.rsplit("/", 1)[-1] if github else title
@@ -138,12 +160,22 @@ def evaluate(item, source_count, now, activity):
         headline = re.sub(r"^Show HN:\s*", "", title, flags=re.IGNORECASE)
         if item["source"] == "Google 资讯":
             headline = headline.rsplit(" - ", 1)[0]
-    if kind in ("免费 VPS", "免费资源"):
+    if kind in FREE_KINDS:
         plan = [
             "找到官方申请入口，核对地区和新用户资格",
             "记录领取步骤、额度、有效期和绑卡要求",
             "验证可用范围，说明到期计费和关闭服务的方法",
         ]
+    elif kind == "收费 VPS":
+        plan = ["核对机房、配置和带宽限制", "对比首购价、续费价和流量费用", "验证部署流程、退款和停用条件"]
+    elif kind == "AI 硬件":
+        plan = [
+            "核对硬件型号、售价和上市时间",
+            "区分厂商标称参数与独立实测结果",
+            "说明适用场景、兼容性和使用成本",
+        ]
+    elif kind == "AI 资讯":
+        plan = ["核对原始公告和发布时间", "对照更新前后的变化和限制", "说明受影响的用户以及如何验证"]
     elif kind == "Skill / 插件":
         plan = [
             "核对仓库、适用客户端和所需权限",
@@ -162,10 +194,14 @@ def evaluate(item, source_count, now, activity):
             "逐步记录操作入口、输入样例和关键设置",
             "展示结果，补充常见错误和解决办法",
         ]
-    if task and kind not in ("免费资源", "免费 VPS"):
+    if task and kind in ("实战教程", "实用软件", "Skill / 插件", "GitHub 项目"):
         plan[-1] = f"演示「{task}」，对照输入和实际结果，记录限制"
     pref = {
         "免费 VPS": 30,
+        "收费 VPS": 26,
+        "AI 资讯": 22,
+        "免费 AI 资讯": 27,
+        "AI 硬件": 26,
         "Skill / 插件": 27,
         "实战教程": 30,
         "实用软件": 28,
@@ -206,6 +242,13 @@ def evaluate(item, source_count, now, activity):
 
 def select(groups, batch=None, activity=None):
     now = db.now()
+    cfg = sources.config()
+    by_heat = cfg.pick_mode == "heat"
+    quotas = {} if by_heat else {q.group: (q.minimum, q.maximum) for q in cfg.quotas}
+
+    def priority(item):
+        return (item["detail"]["热度"] if by_heat else 0, item["score"])
+
     ranked = []
     for t in groups:
         items = t["items"]
@@ -213,21 +256,41 @@ def select(groups, batch=None, activity=None):
         choices = [x for i in items if (x := evaluate(i, count, now, activity or {}))]
         if not choices:
             continue
-        best = max(choices, key=lambda x: x["score"])
+        best = max(choices, key=priority)
         t.update(best)
         items.sort(key=lambda i: i["id"] != t["primary"])
         if t["mark"] != "ignored" and (batch is None or t["id"] in batch):
             ranked.append(t)
-    ranked.sort(key=lambda t: (t["score"], t["newest"], t["id"]), reverse=True)
+    ranked.sort(key=lambda t: (*priority(t), t["newest"], t["id"]), reverse=True)
     seen = set()
-    selected = []
+    counts = Counter()
+    reserved = set()
+    extras = []
     for t in ranked:
         angle = t["capability"]
         if angle and angle in seen:
             continue
+        group = t["category"]
+        if t["items"][0]["source"] == "GitHub":
+            group = "GitHub"
+        elif group in ("免费 VPS", "收费 VPS"):
+            group = "VPS"
+        minimum, maximum = quotas.get(group, (0, None))
+        if maximum is not None and counts[group] >= maximum:
+            continue
         seen.add(angle)
+        counts[group] += 1
+        if counts[group] <= minimum:
+            reserved.add(t["id"])
+        else:
+            extras.append(t["id"])
+
+    # Fill unused slots in ranking order, then restore that order across all groups.
+    chosen = reserved.union(extras[: cfg.pick_limit - len(reserved)])
+    selected = []
+    for t in ranked:
+        if t["id"] not in chosen:
+            continue
         selected.append(t["id"])
         t["rank"] = len(selected)
-        if len(selected) == LIMIT:
-            break
     return selected

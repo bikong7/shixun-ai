@@ -49,8 +49,12 @@ export const pickCats = [
   "GitHub 项目",
   "免费 VPS",
   "免费资源",
+  "收费 VPS",
+  "AI 资讯",
+  "免费 AI 资讯",
+  "AI 硬件",
 ];
-export const cats = [...pickCats, "限时福利", "AI 工具", "AI 资讯", "开源项目"];
+export const cats = [...pickCats, "限时福利", "AI 工具", "开源项目"];
 export const blank = (defaults: any = {}) => ({
   title: "",
   text: "",

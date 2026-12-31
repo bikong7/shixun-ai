@@ -5,13 +5,14 @@ import ipaddress
 import re
 import socket
 from concurrent import futures
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import db
 
@@ -33,8 +34,14 @@ FEEDS = {
     **{name: f"https://{hosts[0]}/" for name, hosts in SOCIAL.items()},
 }
 OFFICIAL = {"Hugging Face", "OpenAI", "Google AI"}
+FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
+AI_TOPIC = re.compile(
+    r"(?<![a-z])(?:ai|agents?|llms?|rag|mcp|gpt|chatgpt|claude|gemini|deepseek|codex|qwen|copilot|openai|cursor|inference|transformers?|anthropic)(?![a-z])|人工智能|智能体|大模型|多模态|推理模型|文生|开源模型|机器学习|深度学习|豆包|通义|元宝|智谱|千问|硅基流动",
+    re.IGNORECASE,
+)
 AI = re.compile(
-    r"(?<![a-z])(?:ai|agents?|llms?|gpu|rag|mcp|api|gpt|chatgpt|claude|gemini|deepseek|codex|qwen|copilot|openai|cursor|inference|transformers?|nvidia|cuda|tokens?)(?![a-z])|人工智能|智能体|大模型|多模态|云服务器|算力|推理模型|文生|开源模型|机器学习|深度学习|豆包|通义|元宝|智谱|千问|硅基流动",
+    AI_TOPIC.pattern
+    + r"|(?<![a-z])(?:gpus?|npu|tpu|api|nvidia|cuda|tokens?|jetson)(?![a-z])|云服务器|算力|人形机器人|智能眼镜|英伟达",
     re.IGNORECASE,
 )
 FREE = re.compile(
@@ -42,6 +49,11 @@ FREE = re.compile(
     re.IGNORECASE,
 )
 NOISE = re.compile(r"英超直播|体育直播|在线赌场|博彩|无插件观看|(?:ai|llm)-free\b", re.IGNORECASE)
+RESOURCE = re.compile(
+    r"API|接口|额度|算力|云存储|GPU|网盘|云盘|课程|素材|模板|电子书|字体|资源包|数据库|域名|数据集|免费(?:软件|工具|资源)|应用限免|工具包|credits?|storage|courses?",
+    re.IGNORECASE,
+)
+VPS_QUERY = "VPS OR 云服务器 OR 轻量应用服务器"
 
 
 def clean_url(url):
@@ -67,6 +79,25 @@ PRACTICAL = re.compile(
 )
 
 
+QUOTA_GROUPS = (
+    "GitHub",
+    "AI 资讯",
+    "免费 AI 资讯",
+    "AI 硬件",
+    "VPS",
+    "免费资源",
+    "实战教程",
+    "实用软件",
+    "Skill / 插件",
+)
+
+
+class Quota(BaseModel):
+    group: str
+    minimum: int = Field(ge=0, strict=True)
+    maximum: int | None = Field(default=None, ge=0, strict=True)
+
+
 class Settings(BaseModel):
     feed_version: int = 2
     social_feeds: dict[str, str] = Field(default_factory=dict, max_length=3)
@@ -75,7 +106,9 @@ class Settings(BaseModel):
     keywords: list[str] = Field(
         default=[
             "免费 VPS 申请",
-            "云服务器 免费试用",
+            VPS_QUERY,
+            '"免费课程" OR "免费素材" OR "免费软件" OR "免费工具"',
+            "AI 芯片 OR AI 眼镜 OR AI 硬件",
             "开源软件 教程",
             "AI Skill 安装",
             "自动化 实战教程",
@@ -83,11 +116,36 @@ class Settings(BaseModel):
         ],
         max_length=12,
     )
-    hours: int = Field(2, ge=1, le=48)
     scheduled: bool = True
+    pick_mode: Literal["quota", "heat"] = "quota"
+    pick_limit: int = Field(default=20, ge=1, strict=True)
+    quotas: list[Quota] = [
+        Quota(group="GitHub", minimum=2, maximum=5),
+        Quota(group="AI 资讯", minimum=1, maximum=5),
+        Quota(group="免费 AI 资讯", minimum=1, maximum=5),
+        Quota(group="AI 硬件", minimum=2),
+        Quota(group="VPS", minimum=2),
+        Quota(group="免费资源", minimum=1),
+    ]
     style: str = Field("", max_length=1600)
     footer: str = Field("", max_length=300)
     author: str = Field("", max_length=16)
+
+    @model_validator(mode="after")
+    def check_quotas(self):
+        groups = {q.group for q in self.quotas}
+        if len(groups) != len(self.quotas) or not groups.issubset(QUOTA_GROUPS):
+            raise ValueError("请选择有效且不重复的选题分类")
+        if self.pick_mode == "quota" and sum(q.minimum for q in self.quotas) > self.pick_limit:
+            raise ValueError(f"保底总数不能超过 {self.pick_limit} 篇")
+        for rule in self.quotas:
+            if rule.maximum is None:
+                continue
+            if rule.minimum > rule.maximum:
+                raise ValueError(f"{rule.group} 的最少篇数不能超过最多篇数")
+            if self.pick_mode == "quota" and rule.maximum > self.pick_limit:
+                raise ValueError(f"{rule.group} 的最多篇数不能超过 {self.pick_limit} 篇")
+        return self
 
     @field_validator("social_feeds")
     @classmethod
@@ -135,23 +193,23 @@ def config():
     return Settings.model_validate(values)
 
 
-def download(url):
-    """Follow each redirect explicitly. Pin the checked public address for custom URLs."""
-    builtin = any(url == f or url.startswith(f + "?") for f in FEEDS.values())
+def download(url, *, source=None):
+    """Allow proxy Fake-IP only on the first request to an exact built-in feed endpoint."""
+    builtin = FEEDS.get(source) == url.partition("?")[0]
     with httpx.Client(timeout=12, trust_env=builtin, headers={"User-Agent": "ShixunReader/1.0"}) as client:
-        for _ in range(5):
+        for hop in range(5):
             u = httpx.URL(url)
             if u.scheme != "https" or u.port not in (None, 443) or u.userinfo:
                 raise ValueError("仅可读取公开 HTTPS 页面")
             addresses = socket.getaddrinfo(u.host, 443, type=socket.SOCK_STREAM)
-            ips = [a[4][0] for a in addresses]
-            if not ips or not all(ipaddress.ip_address(i).is_global for i in ips):
+            ips = [ipaddress.ip_address(a[4][0]) for a in addresses]
+            trusted = builtin and hop == 0
+            if not ips or not all(ip.is_global or (trusted and ip in FAKE_IP_RANGE) for ip in ips):
                 raise ValueError("仅可读取公网地址")
-            ip = next((i for i in ips if ":" not in i), ips[0])
-            trusted = any(u.host == urlsplit(f).hostname for f in FEEDS.values())
+            ip = next((i for i in ips if i.version == 4), ips[0])
             with client.stream(
                 "GET",
-                u if trusted else u.copy_with(host=ip),
+                u if trusted else u.copy_with(host=str(ip)),
                 headers={"Host": u.host},
                 extensions={"sni_hostname": u.host},
             ) as r:
@@ -194,7 +252,7 @@ def read_social(source, url, keyword):
             + "?"
             + urlencode({"q": query, "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"})
         )
-    feed = feedparser.parse(download(url))
+    feed = feedparser.parse(download(url, source="Google 资讯" if indexed else None))
     if not feed.version:
         raise ValueError("无法读取公开索引或订阅，请检查网络和订阅地址")
     for entry in feed.entries[:60]:
@@ -240,8 +298,9 @@ def read(source, url, keyword=""):
     if source == "Hacker News":
         params = {"query": keyword or "AI", "tags": "story", "hitsPerPage": 40}
     if source == "Google 资讯":
-        params = {"q": (keyword or "AI") + " when:7d", "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"}
-    raw = download(url + ("?" + urlencode(params) if params else ""))
+        days = 28 if keyword == VPS_QUERY else 7
+        params = {"q": f"{keyword or 'AI'} when:{days}d", "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"}
+    raw = download(url + ("?" + urlencode(params) if params else ""), source=source)
     if source == "GitHub":
         for x in json.loads(raw)["items"]:
             repo = record(
@@ -298,6 +357,7 @@ def collect_source(name, url, keywords):
                     or name in SOCIAL
                     or AI.search(material)
                     or PRACTICAL.search(material)
+                    or (FREE.search(material) and RESOURCE.search(material))
                     or name not in FEEDS
                 )
             ):
@@ -311,6 +371,7 @@ def collect_source(name, url, keywords):
 
 def batch(settings):
     tasks = []
+    day = date.fromtimestamp(db.now()).toordinal()
     for name, url in {**FEEDS, **settings.extra}.items():
         if name not in settings.enabled:
             continue
@@ -323,9 +384,7 @@ def batch(settings):
                 # Keep the number of public index requests bounded.
                 words = ["开源", "AI 教程"]
                 if settings.keywords:
-                    words.append(
-                        settings.keywords[(db.now() // (settings.hours * 3600)) % len(settings.keywords)]
-                    )
+                    words.append(settings.keywords[day % len(settings.keywords)])
                 words = list(dict.fromkeys(words))
         if name == "GitHub":
             words = ["热门新项目", "实用软件", "Agent Skills", "自动化", "近期大模型"]

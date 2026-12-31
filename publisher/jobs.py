@@ -1,5 +1,6 @@
 import json
 import threading
+from datetime import date
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -118,7 +119,12 @@ def runs():
 
 @router.get("/settings")
 def settings():
-    return {"config": sources.config(), "feeds": sources.FEEDS, "social": list(sources.SOCIAL)}
+    return {
+        "config": sources.config(),
+        "feeds": sources.FEEDS,
+        "social": list(sources.SOCIAL),
+        "quota_groups": sources.QUOTA_GROUPS,
+    }
 
 
 @router.put("/settings")
@@ -134,15 +140,15 @@ def tick():
     cfg = sources.config()
     if not cfg.scheduled or not cfg.enabled:
         return
-    with db.db() as c:
-        last = c.execute("SELECT max(started) FROM runs").fetchone()[0] or 0
-    if db.now() - last >= cfg.hours * 3600 and busy.acquire(blocking=False):
+    today = date.fromtimestamp(db.now()).isoformat()
+    if db.get("last_auto_date") != today and busy.acquire(blocking=False):
         run()
+        db.put("last_auto_date", today)
 
 
 def start():
-    scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler.add_job(tick, "interval", seconds=60, coalesce=True, max_instances=1)
+    scheduler = BackgroundScheduler()  # Use the computer's local time for the daily collection.
+    scheduler.add_job(tick, "cron", hour=7, minute=0, misfire_grace_time=60, coalesce=True, max_instances=1)
     scheduler.add_job(topics.monitor, "interval", minutes=15, coalesce=True, max_instances=1)
     scheduler.start()
     return scheduler

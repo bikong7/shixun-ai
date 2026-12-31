@@ -34,6 +34,7 @@ import {
 import { api, notice, tell, dt, pickCats, blank, domain } from "./api";
 import Editor from "./Editor.vue";
 import ModelSetup from "./ModelSetup.vue";
+import QuotaSettings from "./QuotaSettings.vue";
 import "./main.css";
 const pages = [
   "选题广场",
@@ -59,8 +60,8 @@ const active = ref(0),
   q = ref(""),
   category = ref("全部"),
   list = ref("推荐"),
-  sort = ref("综合评分"),
-  limit = ref(16),
+  sort = ref("默认"),
+  limit = ref(20),
   selected = ref(0);
 const topics = ref<any[]>([]),
   marked = ref<any[]>([]),
@@ -74,6 +75,13 @@ const runs = ref<any>({ running: false, rows: [] }),
   conn = ref<any>({ models: [], accounts: [] }),
   feeds = ref<any>({});
 const social = ref<string[]>([]);
+const quotaEditor = ref<InstanceType<typeof QuotaSettings>>(),
+  quotaGroups = ref<string[]>([]),
+  pickMode = ref("quota"),
+  pickLimit = ref(20);
+const heatRanked = computed(
+  () => pickMode.value === "heat" && list.value === "推荐",
+);
 const busy = ref(""),
   draft = ref<any>(null),
   editor = ref<any>(),
@@ -146,7 +154,7 @@ const name = (id: number) =>
   articles.value.find((x) => x.id === id)?.title || "未命名稿件";
 const totalM = (key: string) => metrics.value.reduce((s, x) => s + x[key], 0);
 watch([q, category, sort, list, source], () => {
-  limit.value = 16;
+  limit.value = 20;
   selected.value = 0;
 });
 watch(list, () => {
@@ -196,6 +204,10 @@ async function loadResources() {
 async function loadSettings() {
   const data = await api("/settings");
   cfg.value = data.config;
+  quotaGroups.value = data.quota_groups;
+  if (pickMode.value !== cfg.value.pick_mode) sort.value = "默认";
+  pickMode.value = cfg.value.pick_mode;
+  pickLimit.value = cfg.value.pick_limit ?? 20;
   feeds.value = data.feeds;
   social.value = data.social;
   keyword.value = cfg.value.keywords.join("，");
@@ -338,9 +350,10 @@ function addSource() {
   extraName.value = extraURL.value = "";
 }
 async function saveConfig() {
+  if (quotaEditor.value?.error) return tell(quotaEditor.value.error);
   cfg.value.keywords = keyword.value.split(/[,，\n]/);
   await api("/settings", cfg.value, "PUT");
-  await loadSettings();
+  await Promise.all([loadSettings(), loadTopics()]);
   tell("设置已保存");
 }
 async function notifications() {
@@ -390,12 +403,9 @@ async function importM() {
       <div class="navfoot">
         <div class="row">
           <span class="dot" :class="{ off: !cfg.scheduled }"></span
-          >{{ cfg.scheduled ? "自动采集中" : "自动采集已关闭" }}
+          >{{ cfg.scheduled ? "自动采集已开启" : "自动采集已关闭" }}
         </div>
-        <small
-          >{{ cfg.scheduled ? "每 " + cfg.hours + " 小时更新 · " : "" }}Windows
-          版</small
-        >
+        <small>{{ cfg.scheduled ? "每天 07:00 采集 · " : "" }}Windows 版</small>
       </div>
     </nav>
     <main>
@@ -422,7 +432,7 @@ async function importM() {
               <p class="muted">
                 {{
                   [
-                    "每轮精选前 10 个实用选题，优先推荐有操作步骤和明确用途的内容。",
+                    `每轮精选最多 ${pickLimit} 个选题，当前${pickMode === "heat" ? "按热度排序" : "按类型配额"}。可在工作台设置中调整。`,
                     "管理本地稿件、修订历史和微信草稿同步状态。",
                     "记录免费额度和使用条件，关注官方页面变化。",
                     "用文章编号录入后台数据，比较已发布内容的表现。",
@@ -492,7 +502,9 @@ async function importM() {
               <option v-for="s in sources">{{ s }}</option>
             </select>
             <select v-model="sort">
-              <option>综合评分</option>
+              <option value="默认">
+                {{ heatRanked ? "按热度排序" : "综合评分" }}
+              </option>
               <option>最新发布</option>
             </select>
           </div>
@@ -528,7 +540,11 @@ async function importM() {
                   }}</small
                   ><small>·</small><small>{{ dt(t.newest) }}</small
                   ><span class="grow"></span
-                  ><b class="score"><Flame />{{ t.score }}</b>
+                  ><b class="score"
+                    ><Flame />{{
+                      heatRanked ? `热度 ${t.detail.热度}` : t.score
+                    }}</b
+                  >
                 </div>
                 <h3>{{ t.headline || t.title }}</h3>
                 <div v-if="t.stars" class="row wrap repo-info">
@@ -539,7 +555,7 @@ async function importM() {
                     }}{{ t.growth }} 星</small
                   >
                 </div>
-                <div class="row">
+                <div class="row wrap">
                   <small>{{ t.items.length }} 条资料</small
                   ><button
                     class="link"
@@ -555,8 +571,17 @@ async function importM() {
                     @click.stop="safe('忽略', () => mark(t, 'ignored'))"
                   >
                     {{ t.mark === "ignored" ? "恢复" : "忽略" }}</button
-                  ><span class="grow"></span
-                  ><button class="link action" @click.stop="start(t)">
+                  ><span class="grow"></span>
+                  <a
+                    class="link action"
+                    :href="t.items[0].url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @click.stop
+                  >
+                    查看原文<ArrowUpRight />
+                  </a>
+                  <button class="link action" @click.stop="start(t)">
                     开始创作<ChevronRight />
                   </button>
                 </div>
@@ -843,6 +868,17 @@ async function importM() {
           </section>
           <div class="split">
             <div class="stack">
+              <QuotaSettings
+                v-if="cfg.quotas"
+                ref="quotaEditor"
+                v-model="cfg.quotas"
+                v-model:mode="cfg.pick_mode"
+                v-model:limit="cfg.pick_limit"
+                :groups="quotaGroups"
+              />
+              <section v-else class="panel pad">
+                重启工作台服务后即可设置选题规则。
+              </section>
               <section class="panel pad stack">
                 <h3>订阅来源</h3>
                 <label
@@ -918,16 +954,9 @@ async function importM() {
                     v-model="cfg.scheduled"
                   />启用定时采集与资源检查</label
                 >
-                <label class="row"
-                  >采集间隔<input
-                    type="number"
-                    v-model.number="cfg.hours"
-                    min="1"
-                    max="48"
-                    style="width: 74px"
-                  />小时</label
-                ><small
-                  >启动器运行时生效，每天检查资源。通知需保持浏览器页面打开。</small
+                <small
+                  >每天
+                  07:00（本机时间）自动采集一次，请保持程序运行。资源每日检查，浏览器通知需保持页面打开。</small
                 ><button @click="notifications">
                   {{ notes ? "关闭" : "开启" }}浏览器通知
                 </button>
