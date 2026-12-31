@@ -58,6 +58,7 @@ const savedSize = Number(localStorage.getItem("topicPageSize") ?? 20);
 const pageSize = ref(pageSizes.includes(savedSize) ? savedSize : 20);
 const page = ref(1);
 const topicList = ref<HTMLElement>();
+const topicDetail = ref<HTMLElement>();
 const active = ref(0),
   menu = ref(false),
   ready = ref(false),
@@ -162,6 +163,23 @@ const picked = computed(
     visibleRows.value.find((t) => t.id === selected.value) ||
     visibleRows.value[0],
 );
+const pickedArticle = computed(() => picked.value?.items[0]);
+async function selectTopic(id: number) {
+  selected.value = id;
+  await nextTick();
+  const detail = topicDetail.value;
+  if (!detail) return;
+  detail.scrollTop = 0;
+  if (window.matchMedia("(max-width: 970px)").matches) {
+    detail.focus({ preventScroll: true });
+    detail.scrollIntoView({ block: "start" });
+  }
+}
+function returnToTopic() {
+  const card = topicList.value?.querySelector<HTMLElement>(".topic.current");
+  card?.focus({ preventScroll: true });
+  card?.scrollIntoView({ block: "center" });
+}
 async function changePage(number: number) {
   page.value = Math.min(pageCount.value, Math.max(1, number));
   selected.value = 0;
@@ -579,9 +597,11 @@ async function importM() {
                 :key="t.id"
                 class="topic"
                 tabindex="0"
-                @keydown.enter.self="selected = t.id"
                 :class="{ current: picked?.id === t.id }"
-                @click="selected = t.id"
+                :aria-current="picked?.id === t.id || undefined"
+                @keydown.enter.self="selectTopic(t.id)"
+                @keydown.space.self.prevent="selectTopic(t.id)"
+                @click="selectTopic(t.id)"
               >
                 <div class="row meta wrap">
                   <b
@@ -688,14 +708,52 @@ async function importM() {
                 </button>
               </div>
             </section>
-            <aside v-if="picked" class="stack side">
+            <aside
+              v-if="picked"
+              ref="topicDetail"
+              class="stack side"
+              tabindex="-1"
+            >
               <section class="panel pad stack">
                 <div class="row">
                   <BookOpen />
                   <h3>选题详情</h3>
                   <span class="grow"></span><small>#{{ picked.id }}</small>
+                  <button class="mobile link" @click="returnToTopic">
+                    <ArrowLeft />返回列表
+                  </button>
                 </div>
                 <h2>{{ picked.headline || picked.title }}</h2>
+                <section
+                  v-if="pickedArticle"
+                  class="topic-overview stack tight"
+                  aria-labelledby="topic-overview-title"
+                  aria-live="polite"
+                >
+                  <h3 id="topic-overview-title">文章概要</h3>
+                  <b
+                    v-if="
+                      pickedArticle.title !== (picked.headline || picked.title)
+                    "
+                  >
+                    {{ pickedArticle.title }}
+                  </b>
+                  <div class="row wrap">
+                    <small>{{ pickedArticle.source }}</small>
+                    <small v-if="pickedArticle.published">
+                      发布于 {{ dt(pickedArticle.published) }}
+                    </small>
+                  </div>
+                  <p class="excerpt">
+                    {{ pickedArticle.excerpt?.trim() || "该来源未提供摘要。" }}
+                  </p>
+                  <a
+                    :href="pickedArticle.url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    >查看原文<ArrowUpRight />
+                  </a>
+                </section>
                 <div class="plan" v-if="picked.plan">
                   <b>建议实测步骤</b>
                   <ol>
@@ -742,7 +800,11 @@ async function importM() {
                 </div>
                 <hr />
                 <h3>参考来源</h3>
-                <div v-for="item of picked.items" class="stack tight">
+                <div
+                  v-for="item of picked.items"
+                  :key="item.id"
+                  class="stack tight"
+                >
                   <a
                     class="row"
                     :href="item.url"
@@ -751,7 +813,12 @@ async function importM() {
                     >{{ item.source }} · {{ domain(item.url) }}<ArrowUpRight
                   /></a>
                   <b>{{ item.title }}</b>
-                  <p class="excerpt" v-if="item.excerpt">{{ item.excerpt }}</p>
+                  <p
+                    v-if="item.id !== pickedArticle?.id && item.excerpt"
+                    class="excerpt"
+                  >
+                    {{ item.excerpt }}
+                  </p>
                 </div>
               </section>
             </aside>

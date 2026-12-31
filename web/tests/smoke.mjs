@@ -47,6 +47,26 @@ try {
       await expect(original).toHaveURL(repo);
       await original.close();
       await expect(p.locator(".topic.current .rank")).toHaveText("01");
+      const cards = p.locator(".topic");
+      const overview = p.getByRole("region", { name: "文章概要" });
+      await expect(overview).toContainText("该来源未提供摘要。");
+      await expect(
+        overview.getByRole("link", { name: "查看原文" }),
+      ).toHaveAttribute("href", "https://example.com/");
+      await cards.nth(1).locator("h3").click();
+      await expect(cards.nth(1)).toHaveAttribute("aria-current", "true");
+      await expect(overview).toContainText("GitHub");
+      await expect(overview).toContainText("发布于");
+      await expect(overview.getByText("OCR desktop app")).toBeInViewport();
+      await expect(
+        overview.getByRole("link", { name: "查看原文" }),
+      ).toHaveAttribute("href", repo);
+      if (width < 970) {
+        await button("返回列表").click();
+        await expect(cards.nth(1)).toBeFocused();
+      }
+      await cards.first().press("Enter");
+      await expect(overview.getByText("该来源未提供摘要。")).toBeInViewport();
       await button("AI 硬件").click();
       await expect(p.locator(".topic")).toHaveCount(2);
       await button("全部").click();

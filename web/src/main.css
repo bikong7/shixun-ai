@@ -557,9 +557,19 @@ header > svg {
   top: 16px;
   max-height: calc(100vh - 32px);
   overflow: auto;
+  scroll-margin-top: 16px;
 }
 .side h2 {
   font-size: 18px;
+}
+.topic-overview {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f9fbfb;
+}
+.topic-overview a {
+  align-self: flex-start;
 }
 .side svg {
   color: var(--green);
@@ -811,20 +821,6 @@ header > svg {
   .edit:not(.showpreview) .preview,
   .showpreview fieldset {
     display: none;
-  }
-  .topic.current {
-    background: #fff;
-    box-shadow: none;
-  }
-  .topic.current:focus {
-    box-shadow: inset 3px 0 var(--green);
-  }
-  .side {
-    order: 0;
-  }
-  .topiclist:has(.current:focus) {
-    max-height: 60vh;
-    overflow: auto;
   }
 }
 @media (max-width: 650px) {
