@@ -80,7 +80,14 @@ def run():
                 if name == "GitHub":
                     repos.update((item["url"], item) for item in items)
                 result.append(
-                    {"source": name, "keyword": k, "added": added, "count": len(items), "error": error}
+                    {
+                        "source": name,
+                        "keyword": k,
+                        "added": added,
+                        "count": len(items),
+                        "ranking": sources.ranking_label(name, items),
+                        "error": error,
+                    }
                 )
                 with db.db() as c:
                     c.execute("UPDATE runs SET result=? WHERE id=?", (db.dump(result), num))
@@ -122,8 +129,8 @@ def settings():
     return {
         "config": sources.config(),
         "feeds": sources.FEEDS,
+        "source_limit": sources.SOURCE_LIMIT,
         "social": list(sources.SOCIAL),
-        "quota_groups": sources.QUOTA_GROUPS,
     }
 
 

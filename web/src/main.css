@@ -590,13 +590,45 @@ header > svg {
   color: #586e73;
   line-height: 1.85;
 }
-.more {
-  width: 100%;
-  border: 0;
-  border-radius: 0;
+.topiclist {
+  scroll-margin-top: 84px;
+}
+.page-options,
+.pagination {
+  justify-content: space-between;
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.page-options {
+  border-bottom: 1px solid var(--line);
+}
+.page-size {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.page-size label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.page-size input {
+  accent-color: var(--green);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+}
+.page-size input:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+.pagination {
+  justify-content: center;
+  gap: 16px;
   border-top: 1px solid var(--line);
-  padding: 15px;
-  color: var(--green);
 }
 .empty {
   display: flex;
@@ -616,6 +648,10 @@ header > svg {
 .log {
   padding: 8px 0;
   border-bottom: 1px solid #edf0f1;
+}
+.log-info {
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
 }
 .record {
   margin-bottom: 14px;
@@ -815,7 +851,8 @@ header > svg {
     width: 100%;
   }
   .switch button {
-    flex: 1;
+    flex: 1 0 auto;
+    padding: 5px 6px;
   }
   .search {
     width: 100%;

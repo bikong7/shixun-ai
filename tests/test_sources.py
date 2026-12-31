@@ -1,4 +1,6 @@
+import json
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -106,7 +108,6 @@ def test_ingest(monkeypatch, client):
 
 def test_default_social_feeds(client, monkeypatch):
     from email.utils import formatdate
-    from urllib.parse import parse_qs, urlsplit
 
     names = set(sources.SOCIAL)
     assert names == {"微信公众号", "小红书", "抖音"}
@@ -161,3 +162,115 @@ def test_social_subscription(client, monkeypatch):
     assert client.get("/api/topics?shortlist=true").json()["rows"][0]["category"] == "Skill / 插件"
     cfg["social_feeds"]["小红书"] = "http://example.org/rss"
     assert client.put("/api/settings", json=cfg).status_code == 422
+
+
+def test_top_ten_per_platform_across_searches_and_runs(monkeypatch, client):
+    def read(name, url, keyword):
+        if keyword == "自动化":
+            raise TimeoutError()
+        if name == "GitHub" and keyword not in ("热门新项目", "近期大模型"):
+            return
+        start = 6 if keyword == "近期大模型" else 0
+        for i in range(start, start + 14):
+            heat = 100 if i == 6 and start else i
+            yield sources.record(
+                name, f"AI 工具 {i}", f"https://example.org/{i}?utm_source={start}", heat=heat
+            )
+        yield sources.record(name, "博彩", "https://example.org/spam", heat=1000)
+
+    monkeypatch.setattr(sources, "read", read)
+    assert client.get("/api/settings").json()["source_limit"] == 10
+    assert client.put("/api/settings", json={"enabled": ["GitHub", "V2EX"]}).is_success
+    assert client.post("/api/collect").is_success
+    result = jobs.runs()["rows"][0]["result"]
+    assert [(r["keyword"], r["error"]) for r in result if r["error"]] == [("自动化", "TimeoutError")]
+    assert [(r["source"], r["count"], r["added"]) for r in result if not r["error"]] == [
+        ("V2EX", 10, 10),
+        ("GitHub", 10, 10),
+    ]
+    with db.db() as c:
+        for name, expected in (("V2EX", list(range(13, 3, -1))), ("GitHub", [100, *range(19, 10, -1)])):
+            rows = c.execute("SELECT heat FROM items WHERE source=? ORDER BY rowid", (name,))
+            assert [r[0] for r in rows] == expected
+    assert len(db.get("github_activity")) == 10
+    jobs.tick()
+    runs = jobs.runs()["rows"]
+    assert len(runs) == 2
+    assert [(r["count"], r["added"]) for r in runs[0]["result"] if not r["error"]] == [(10, 0), (10, 0)]
+
+
+def test_feed_heat_for_social_and_custom_subscriptions(monkeypatch):
+    def download(url, *, source=None):
+        entries = "".join(
+            f"""<item><title>AI 教程 {i}</title><link>https://www.douyin.com/video/{i}</link>
+            <likes>{i}</likes><slash:comments>{i}</slash:comments><comments>https://example.org</comments>
+            </item>"""
+            for i in range(15)
+        )
+        return f"""<rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/">
+            <channel>{entries}</channel></rss>""".encode()
+
+    monkeypatch.setattr(sources, "download", download)
+    cfg = sources.Settings(
+        enabled=["抖音", "订阅"],
+        social_feeds={"抖音": "https://example.org/videos"},
+        extra={"订阅": "https://example.org/rss"},
+    )
+    rows = list(sources.batch(cfg))
+    assert [r[0] for r in rows] == ["抖音", "订阅"]
+    for name, _, items, error in rows:
+        assert not error
+        assert [x["heat"] for x in items] == list(range(28, 8, -2))
+        assert sources.ranking_label(name, items) == "订阅热度"
+
+
+def test_v2ex_hot_feed_keeps_popular_topics_outside_keyword_filter(monkeypatch):
+    rows = [
+        {"title": f"社区讨论 {i}", "url": f"https://www.v2ex.com/t/{i}", "replies": i, "created": db.now()}
+        for i in range(1, 11)
+    ]
+    monkeypatch.setattr(sources, "download", lambda url, source: json.dumps(rows).encode())
+    [(_, _, items, error)] = sources.batch(sources.Settings(enabled=["V2EX"]))
+    assert not error
+    assert [x["heat"] for x in items] == list(range(10, 0, -1))
+
+
+def test_unmeasured_rank_counts_distinct_queries_without_inflating_heat(monkeypatch):
+    def read(name, url, keyword):
+        for i in [0, 1, 1, 1, 2, 3] if keyword == "开源" else [4, 3]:
+            yield sources.record(name, str(i), f"https://example.org/{i}", published=i)
+
+    monkeypatch.setattr(sources, "read", read)
+    cfg = sources.Settings(enabled=["小红书"], keywords=["开源"])
+    [(name, keywords, items, error)] = sources.batch(cfg)
+    assert not error and keywords == "开源、AI 教程"
+    assert [x["title"] for x in items] == ["3", "4", "0", "1", "2"]
+    assert all(x["heat"] == 0 for x in items)
+    assert sources.ranking_label(name, items) == "估算热度"
+
+
+def test_hacker_news_recent_stories_ranked_by_engagement(monkeypatch):
+    now = db.now()
+    monkeypatch.setattr(db, "now", lambda: now)
+    queries = []
+
+    def download(url, *, source=None):
+        queries.append(parse_qs(urlsplit(url).query))
+        hits = [
+            {
+                "title": f"AI 工具 {i}",
+                "url": f"https://example.org/{i}",
+                "created_at_i": now - i,
+                "points": i,
+                "num_comments": 10 if i == 1 else 0,
+            }
+            for i in range(15)
+        ]
+        return json.dumps({"hits": hits}).encode()
+
+    monkeypatch.setattr(sources, "download", download)
+    cfg = sources.Settings(enabled=["Hacker News"], keywords=["AI"])
+    [(_, _, items, error)] = sources.batch(cfg)
+    assert not error and len(queries) == 1
+    assert queries[0]["numericFilters"] == [f"created_at_i>{now - 7 * 86400}"]
+    assert [x["heat"] for x in items] == [21, *range(14, 5, -1)]

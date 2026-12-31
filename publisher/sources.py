@@ -4,6 +4,7 @@ import calendar
 import ipaddress
 import re
 import socket
+from collections import Counter
 from concurrent import futures
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
@@ -12,9 +13,12 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from . import db
+
+SOURCE_LIMIT = 10
+HEAT_METRICS = {"GitHub": "星标数", "Hacker News": "积分 + 评论数 × 2", "V2EX": "回复数"}
 
 SOCIAL = {
     "微信公众号": ("mp.weixin.qq.com",),
@@ -26,7 +30,7 @@ FEEDS = {
     "V2EX": "https://www.v2ex.com/api/topics/hot.json",
     "InfoQ": "https://www.infoq.cn/feed",
     "GitHub": "https://api.github.com/search/repositories",
-    "Hacker News": "https://hn.algolia.com/api/v1/search_by_date",
+    "Hacker News": "https://hn.algolia.com/api/v1/search",
     "Hugging Face": "https://huggingface.co/blog/feed.xml",
     "OpenAI": "https://openai.com/news/rss.xml",
     "Google AI": "https://blog.google/innovation-and-ai/technology/ai/rss/",
@@ -79,25 +83,6 @@ PRACTICAL = re.compile(
 )
 
 
-QUOTA_GROUPS = (
-    "GitHub",
-    "AI 资讯",
-    "免费 AI 资讯",
-    "AI 硬件",
-    "VPS",
-    "免费资源",
-    "实战教程",
-    "实用软件",
-    "Skill / 插件",
-)
-
-
-class Quota(BaseModel):
-    group: str
-    minimum: int = Field(ge=0, strict=True)
-    maximum: int | None = Field(default=None, ge=0, strict=True)
-
-
 class Settings(BaseModel):
     feed_version: int = 2
     social_feeds: dict[str, str] = Field(default_factory=dict, max_length=3)
@@ -117,35 +102,15 @@ class Settings(BaseModel):
         max_length=12,
     )
     scheduled: bool = True
-    pick_mode: Literal["quota", "heat"] = "quota"
-    pick_limit: int = Field(default=20, ge=1, strict=True)
-    quotas: list[Quota] = [
-        Quota(group="GitHub", minimum=2, maximum=5),
-        Quota(group="AI 资讯", minimum=1, maximum=5),
-        Quota(group="免费 AI 资讯", minimum=1, maximum=5),
-        Quota(group="AI 硬件", minimum=2),
-        Quota(group="VPS", minimum=2),
-        Quota(group="免费资源", minimum=1),
-    ]
+    pick_mode: Literal["score", "heat"] = "score"
     style: str = Field("", max_length=1600)
     footer: str = Field("", max_length=300)
     author: str = Field("", max_length=16)
 
-    @model_validator(mode="after")
-    def check_quotas(self):
-        groups = {q.group for q in self.quotas}
-        if len(groups) != len(self.quotas) or not groups.issubset(QUOTA_GROUPS):
-            raise ValueError("请选择有效且不重复的选题分类")
-        if self.pick_mode == "quota" and sum(q.minimum for q in self.quotas) > self.pick_limit:
-            raise ValueError(f"保底总数不能超过 {self.pick_limit} 篇")
-        for rule in self.quotas:
-            if rule.maximum is None:
-                continue
-            if rule.minimum > rule.maximum:
-                raise ValueError(f"{rule.group} 的最少篇数不能超过最多篇数")
-            if self.pick_mode == "quota" and rule.maximum > self.pick_limit:
-                raise ValueError(f"{rule.group} 的最多篇数不能超过 {self.pick_limit} 篇")
-        return self
+    @field_validator("pick_mode", mode="before")
+    @classmethod
+    def migrate_pick_mode(cls, value):
+        return "score" if value == "quota" else value
 
     @field_validator("social_feeds")
     @classmethod
@@ -241,6 +206,20 @@ def record(source, title, url, excerpt="", published=0, heat=0):
     }
 
 
+def feed_heat(entry):
+    """Read numeric feed extensions only. RSS comments can also be a discussion URL."""
+
+    def count(value):
+        value = str(value).strip()
+        return int(value) if re.fullmatch(r"[0-9]{1,15}", value) else 0
+
+    comments = count(entry.get("slash_comments")) or count(entry.get("comments"))
+    interactions = count(entry.get("likes")) + comments + count(entry.get("shares"))
+    media = entry.get("media_statistics")
+    views = count(entry.get("views")) or (count(media.get("views")) if isinstance(media, dict) else 0)
+    return count(entry.get("heat")) or interactions or views
+
+
 def read_social(source, url, keyword):
     """Use public, domain-restricted index results or a user-supplied feed."""
     hosts = SOCIAL[source]
@@ -276,7 +255,7 @@ def read_social(source, url, keyword):
         title = entry.get("title", "")
         if indexed and entry.get("source", {}).get("title"):
             title = title.removesuffix(" - " + entry.source.title)
-        yield record(source, title, link, entry.get("summary", ""), timestamp)
+        yield record(source, title, link, entry.get("summary", ""), timestamp, feed_heat(entry))
 
 
 def read(source, url, keyword=""):
@@ -296,7 +275,12 @@ def read(source, url, keyword=""):
         }
         params = {"q": query.get(keyword, f"topic:llm created:>={since}"), "sort": "stars", "per_page": 30}
     if source == "Hacker News":
-        params = {"query": keyword or "AI", "tags": "story", "hitsPerPage": 40}
+        params = {
+            "query": keyword or "AI",
+            "tags": "story",
+            "numericFilters": f"created_at_i>{db.now() - 7 * 86400}",
+            "hitsPerPage": 100,
+        }
     if source == "Google 资讯":
         days = 28 if keyword == VPS_QUERY else 7
         params = {"q": f"{keyword or 'AI'} when:{days}d", "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"}
@@ -339,6 +323,7 @@ def read(source, url, keyword=""):
                 urljoin(url, x.get("link", "")),
                 x.get("summary"),
                 calendar.timegm(dt) if dt else 0,
+                feed_heat(x),
             )
 
 
@@ -353,7 +338,7 @@ def collect_source(name, url, keywords):
                 x["url"]
                 and x["title"]
                 and (
-                    name in OFFICIAL | {"GitHub"}
+                    name in OFFICIAL | {"GitHub", "V2EX"}
                     or name in SOCIAL
                     or AI.search(material)
                     or PRACTICAL.search(material)
@@ -367,6 +352,40 @@ def collect_source(name, url, keywords):
         return [], f"HTTP {e.response.status_code}"
     except Exception as e:  # noqa: BLE001 - an invalid external feed must not cancel other sources
         return [], str(e)[:100] if type(e) is ValueError else type(e).__name__
+
+
+def top_items(searches):
+    """Rank one source across all successful searches, without inventing engagement counts."""
+    items = {}
+    hits = Counter()
+    best_position = {}
+    for results in searches:
+        hits.update({item["url"] for item in results})
+        for position, item in enumerate(results):
+            url = item["url"]
+            best_position[url] = min(position, best_position.get(url, position))
+            old = items.get(url)
+            if old is None or (item["heat"], item["published"]) > (old["heat"], old["published"]):
+                items[url] = item
+
+    def rank(item):
+        url = item["url"]
+        if item["heat"] or item["source"] in HEAT_METRICS:
+            return item["heat"], 0, 0, item["published"]
+        return 0, hits[url], -best_position[url], item["published"]
+
+    return sorted(items.values(), key=rank, reverse=True)[:SOURCE_LIMIT]
+
+
+def ranking_label(name, items):
+    if not items:
+        return ""
+    if name in HEAT_METRICS:
+        return HEAT_METRICS[name]
+    measured = sum(item["heat"] > 0 for item in items)
+    if not measured:
+        return "估算热度"
+    return "订阅热度" if measured == len(items) else "订阅热度优先，其余估算"
 
 
 def batch(settings):
@@ -385,15 +404,24 @@ def batch(settings):
                 words = ["开源", "AI 教程"]
                 if settings.keywords:
                     words.append(settings.keywords[day % len(settings.keywords)])
-                words = list(dict.fromkeys(words))
         if name == "GitHub":
             words = ["热门新项目", "实用软件", "Agent Skills", "自动化", "近期大模型"]
         if name == "Google 资讯":
             words = settings.keywords or [""]
         if name == "Hacker News":
             words = ["AI"] + [x for x in settings.keywords if x.isascii()][:2]
-        tasks.extend((name, url, k) for k in words)
+        tasks.extend((name, url, k) for k in dict.fromkeys(words))
     with futures.ThreadPoolExecutor(max_workers=6) as pool:
-        results = [(name, k, pool.submit(collect_source, name, url, k)) for name, url, k in tasks]
-        for name, k, future in results:
-            yield name, k, *future.result()
+        pending = {}
+        for name, url, keyword in tasks:
+            pending.setdefault(name, {})[keyword] = pool.submit(collect_source, name, url, keyword)
+        for name, searches in pending.items():
+            successful = {}
+            for keyword, future in searches.items():
+                items, error = future.result()
+                if error:
+                    yield name, keyword, [], error
+                else:
+                    successful[keyword] = items
+            if successful:
+                yield name, "、".join(successful), top_items(successful.values()), ""

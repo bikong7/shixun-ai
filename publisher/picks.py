@@ -2,7 +2,6 @@
 
 import math
 import re
-from collections import Counter
 
 from . import db, sources
 
@@ -236,7 +235,6 @@ def evaluate(item, source_count, now, activity):
         "since": obs.get("since"),
         "hot": hot,
         "primary": item["id"],
-        "capability": task if github else "",
     }
 
 
@@ -244,7 +242,6 @@ def select(groups, batch=None, activity=None):
     now = db.now()
     cfg = sources.config()
     by_heat = cfg.pick_mode == "heat"
-    quotas = {} if by_heat else {q.group: (q.minimum, q.maximum) for q in cfg.quotas}
 
     def priority(item):
         return (item["detail"]["热度"] if by_heat else 0, item["score"])
@@ -262,35 +259,6 @@ def select(groups, batch=None, activity=None):
         if t["mark"] != "ignored" and (batch is None or t["id"] in batch):
             ranked.append(t)
     ranked.sort(key=lambda t: (*priority(t), t["newest"], t["id"]), reverse=True)
-    seen = set()
-    counts = Counter()
-    reserved = set()
-    extras = []
-    for t in ranked:
-        angle = t["capability"]
-        if angle and angle in seen:
-            continue
-        group = t["category"]
-        if t["items"][0]["source"] == "GitHub":
-            group = "GitHub"
-        elif group in ("免费 VPS", "收费 VPS"):
-            group = "VPS"
-        minimum, maximum = quotas.get(group, (0, None))
-        if maximum is not None and counts[group] >= maximum:
-            continue
-        seen.add(angle)
-        counts[group] += 1
-        if counts[group] <= minimum:
-            reserved.add(t["id"])
-        else:
-            extras.append(t["id"])
-
-    # Fill unused slots in ranking order, then restore that order across all groups.
-    chosen = reserved.union(extras[: cfg.pick_limit - len(reserved)])
-    selected = []
-    for t in ranked:
-        if t["id"] not in chosen:
-            continue
-        selected.append(t["id"])
-        t["rank"] = len(selected)
-    return selected
+    for position, topic in enumerate(ranked, start=1):
+        topic["rank"] = position
+    return [topic["id"] for topic in ranked]

@@ -105,57 +105,16 @@ try {
     await nav("工作台设置");
     await fit();
     if (process.argv.includes("--local-model")) {
-      const quotas = p.getByRole("region", { name: "选题规则" });
-      const mode = quotas.getByLabel("规则模式");
-      const groups = quotas.getByRole("combobox", { name: /规则 \d+ 分类/ });
-      const cap = quotas.getByLabel("每轮最多选题数");
-      await expect(mode).toHaveValue("quota");
-      await expect(groups).toHaveCount(6);
-      await cap.fill("0");
-      await expect(quotas.getByRole("alert")).toContainText("正整数");
-      await cap.fill("8");
-      await expect(quotas.getByRole("alert")).toContainText(
-        "保底总数不能超过 8 篇",
-      );
-      await cap.fill("20");
-      await button("添加规则").click();
-      await quotas.getByLabel("规则 7 分类").selectOption("实用软件");
-      await quotas.getByLabel("实用软件 最少篇数").fill("12");
-      await expect(quotas.getByRole("alert")).toContainText("保底总数不能超过");
-      await quotas.getByLabel("实用软件 最少篇数").fill("2");
-      await quotas.getByLabel("实用软件 最多篇数").fill("1");
-      await expect(quotas.getByRole("alert")).toContainText("最少篇数不能超过");
-      await quotas.getByLabel("实用软件 最多篇数").fill("6");
-      await expect(quotas.getByText("10% – 30%")).toBeVisible();
-      await cap.fill("12");
-      await expect(quotas.getByText("16.7% – 50%")).toBeVisible();
-      await fit();
+      await expect(p.getByLabel("每轮最多选题数")).toHaveCount(0);
+      const mode = p.getByLabel("推荐选题的默认顺序");
+      await mode.selectOption("heat");
       await button("保存全部设置").click();
       await p.getByText("设置已保存", { exact: true }).waitFor();
       await nav("选题广场");
-      await expect(p.getByText(/每轮精选最多 12 个选题/)).toBeVisible();
-      await expect(p.locator(".topic")).toHaveCount(10);
-      await p.reload();
+      await button("推荐").click();
+      await expect(p.locator(".topic .score").first()).toContainText("热度 15");
       await nav("工作台设置");
-      await expect(cap).toHaveValue("12");
-      await mode.selectOption({ label: "按热度排序" });
-      await cap.fill("1");
-      await expect(groups).toHaveCount(0);
-      await expect(quotas.getByRole("alert")).toHaveCount(0);
-      await fit();
-      await button("保存全部设置").click();
-      await p.getByText("设置已保存", { exact: true }).waitFor();
-      await nav("选题广场");
-      await expect(p.locator(".topic")).toHaveCount(1);
-      await expect(p.locator(".topic .score")).toContainText("热度 15");
-      await p.reload();
-      await nav("工作台设置");
-      await expect(mode).toHaveValue("heat");
-      await mode.selectOption({ label: "按类型配额" });
-      await expect(quotas.getByLabel("实用软件 最多篇数")).toHaveValue("6");
-      await button("删除 实用软件 规则").click();
-      await expect(groups).toHaveCount(6);
-      await cap.fill("24");
+      await mode.selectOption("score");
     }
     for (const platform of ["微信公众号", "小红书", "抖音"]) {
       await expect(
@@ -175,8 +134,41 @@ try {
     if (process.argv.includes("--local-model")) {
       await nav("选题广场");
       await expect(p.locator(".topic")).toHaveCount(20);
-      await button("加载更多 · 共 24 个选题").click();
+      await button("本轮全部").click();
+      const size = (n) => p.getByRole("radio", { name: n, exact: true });
+      await expect(size("20")).toBeChecked();
+      await expect(p.getByText("共 32 条", { exact: true })).toBeVisible();
+      await size("10").check();
+      await expect(p.locator(".topic")).toHaveCount(10);
+      await expect(button("上一页")).toBeDisabled();
+      await button("下一页").click();
+      await expect(p.locator(".topic.current .rank")).toHaveText("11");
+      await expect(p.locator(".side h2")).toHaveText(
+        await p.locator(".topic h3").first().innerText(),
+      );
+      await button("上一页").click();
+      await expect(p.locator(".topic.current .rank")).toHaveText("01");
+      await size("30").check();
+      await expect(p.locator(".topic")).toHaveCount(30);
+      await button("下一页").click();
+      await expect(p.locator(".topic")).toHaveCount(2);
+      await expect(button("下一页")).toBeDisabled();
+      const search = p.getByPlaceholder("搜索选题或摘录");
+      await search.fill("社区讨论");
+      await expect(p.locator(".topic")).toHaveCount(8);
+      await expect(p.locator(".topic.current .rank")).toHaveText("01");
+      await search.clear();
+      await size("全部").check();
+      await expect(p.locator(".topic")).toHaveCount(32);
+      await expect(button("下一页")).toHaveCount(0);
+      await fit();
+      await p.reload();
+      await expect(size("全部")).toBeChecked();
+      await expect(p.locator(".topic")).toHaveCount(32);
+      await button("推荐").click();
       await expect(p.locator(".topic")).toHaveCount(24);
+      await size("20").check();
+      await expect(p.locator(".topic")).toHaveCount(20);
     }
     await nav("采集记录");
     await fit();

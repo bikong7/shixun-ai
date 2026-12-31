@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import {
   Radio,
   Newspaper,
@@ -34,7 +34,6 @@ import {
 import { api, notice, tell, dt, pickCats, blank, domain } from "./api";
 import Editor from "./Editor.vue";
 import ModelSetup from "./ModelSetup.vue";
-import QuotaSettings from "./QuotaSettings.vue";
 import "./main.css";
 const pages = [
   "选题广场",
@@ -54,16 +53,21 @@ const icons = [
   Settings2,
   PenLine,
 ];
+const pageSizes = [10, 20, 30, 0];
+const savedSize = Number(localStorage.getItem("topicPageSize") ?? 20);
+const pageSize = ref(pageSizes.includes(savedSize) ? savedSize : 20);
+const page = ref(1);
+const topicList = ref<HTMLElement>();
 const active = ref(0),
   menu = ref(false),
   ready = ref(false),
   q = ref(""),
   category = ref("全部"),
-  list = ref("推荐"),
+  list = ref("本轮全部"),
   sort = ref("默认"),
-  limit = ref(20),
   selected = ref(0);
 const topics = ref<any[]>([]),
+  remaining = ref<any[]>([]),
   marked = ref<any[]>([]),
   showModels = ref(false),
   articles = ref<any[]>([]),
@@ -75,10 +79,13 @@ const runs = ref<any>({ running: false, rows: [] }),
   conn = ref<any>({ models: [], accounts: [] }),
   feeds = ref<any>({});
 const social = ref<string[]>([]);
-const quotaEditor = ref<InstanceType<typeof QuotaSettings>>(),
-  quotaGroups = ref<string[]>([]),
-  pickMode = ref("quota"),
-  pickLimit = ref(20);
+const sourceLimit = ref<number>();
+const collectionHint = computed(() =>
+  sourceLimit.value
+    ? `每个平台每轮最多采集 ${sourceLimit.value} 条。合并各搜索词的结果并按链接去重后，按热度从高到低选取。没有热度数据时，优先选取命中搜索词更多、来源排名更靠前的内容。`
+    : "重启工作台服务后即可按平台采集热门内容。",
+);
+const pickMode = ref("score");
 const heatRanked = computed(
   () => pickMode.value === "heat" && list.value === "推荐",
 );
@@ -106,18 +113,17 @@ const syncCount = computed(
       a.syncs.some((x: any) => x.status === "done" && x.version === a.version),
     ).length,
 );
-const pool = computed(() =>
-  list.value === "推荐"
-    ? topics.value
-    : marked.value.filter(
-        (t) => t.mark === (list.value === "已收藏" ? "saved" : "ignored"),
-      ),
-);
-const categories = computed(() =>
-  list.value === "推荐"
-    ? pickCats
-    : [...new Set(pool.value.map((t) => t.category))],
-);
+const batchTopics = computed(() => [...topics.value, ...remaining.value]);
+const pool = computed(() => {
+  if (list.value === "本轮全部") return batchTopics.value;
+  if (list.value === "推荐") return topics.value;
+  return marked.value.filter(
+    (t) => t.mark === (list.value === "已收藏" ? "saved" : "ignored"),
+  );
+});
+const categories = computed(() => [
+  ...new Set(pool.value.map((t) => t.category)),
+]);
 const rows = computed(() => {
   let value = pool.value.filter(
     (t) =>
@@ -126,17 +132,42 @@ const rows = computed(() => {
         t.headline?.toLowerCase().includes(q.value.trim().toLowerCase()) ||
         t.title.toLowerCase().includes(q.value.trim().toLowerCase()) ||
         t.items.some((x: any) =>
-          x.excerpt.toLowerCase().includes(q.value.trim().toLowerCase()),
+          (x.title + " " + x.excerpt)
+            .toLowerCase()
+            .includes(q.value.trim().toLowerCase()),
         )) &&
       (source.value === "全部来源" ||
         t.items.some((x: any) => x.source === source.value)),
   );
   if (sort.value === "最新发布") value.sort((a, b) => b.newest - a.newest);
+  else if (list.value !== "推荐")
+    value.sort(
+      (a, b) => b.score - a.score || b.newest - a.newest || b.id - a.id,
+    );
   return value;
 });
-const picked = computed(
-  () => rows.value.find((t) => t.id === selected.value) || rows.value[0],
+const pageCount = computed(() =>
+  pageSize.value
+    ? Math.max(1, Math.ceil(rows.value.length / pageSize.value))
+    : 1,
 );
+const offset = computed(() => (page.value - 1) * pageSize.value);
+const visibleRows = computed(() =>
+  pageSize.value
+    ? rows.value.slice(offset.value, offset.value + pageSize.value)
+    : rows.value,
+);
+const picked = computed(
+  () =>
+    visibleRows.value.find((t) => t.id === selected.value) ||
+    visibleRows.value[0],
+);
+async function changePage(number: number) {
+  page.value = Math.min(pageCount.value, Math.max(1, number));
+  selected.value = 0;
+  await nextTick();
+  topicList.value?.scrollIntoView({ block: "start" });
+}
 const sources = computed(() =>
   Array.from(
     new Set(
@@ -153,8 +184,12 @@ const running = computed(() => runs.value.running || busy.value === "采集");
 const name = (id: number) =>
   articles.value.find((x) => x.id === id)?.title || "未命名稿件";
 const totalM = (key: string) => metrics.value.reduce((s, x) => s + x[key], 0);
-watch([q, category, sort, list, source], () => {
-  limit.value = 20;
+watch(pageSize, (size) => localStorage.setItem("topicPageSize", String(size)));
+watch(pageCount, (pages) => {
+  if (page.value > pages) page.value = pages;
+});
+watch([q, category, sort, list, source, pageSize], () => {
+  page.value = 1;
   selected.value = 0;
 });
 watch(list, () => {
@@ -190,6 +225,7 @@ async function safe(label: string, fn: () => Promise<unknown>) {
 async function loadTopics() {
   const res = await api("/topics?shortlist=true");
   topics.value = res.rows;
+  remaining.value = res.remaining ?? [];
   marked.value = res.marked;
   if (source.value !== "全部来源" && !sources.value.includes(source.value))
     source.value = "全部来源";
@@ -204,11 +240,10 @@ async function loadResources() {
 async function loadSettings() {
   const data = await api("/settings");
   cfg.value = data.config;
-  quotaGroups.value = data.quota_groups;
   if (pickMode.value !== cfg.value.pick_mode) sort.value = "默认";
   pickMode.value = cfg.value.pick_mode;
-  pickLimit.value = cfg.value.pick_limit ?? 20;
   feeds.value = data.feeds;
+  sourceLimit.value = data.source_limit;
   social.value = data.social;
   keyword.value = cfg.value.keywords.join("，");
   conn.value = await api("/connection");
@@ -243,13 +278,15 @@ async function poll() {
     runs.value = res;
     if (last.value?.finished && (last.value.id !== before || !finished)) {
       await loadTopics();
+      page.value = 1;
+      selected.value = 0;
       notify(
         last.value.result.every((x: any) => x.error)
-          ? "采集失败，保留上次推荐，请查看采集记录"
+          ? "采集失败，保留上次结果，请查看采集记录"
           : "采集完成，新增 " +
               count.value +
-              " 条线索，精选 " +
-              topics.value.length +
+              " 条线索，本轮共 " +
+              batchTopics.value.length +
               " 个选题",
       );
     }
@@ -350,7 +387,6 @@ function addSource() {
   extraName.value = extraURL.value = "";
 }
 async function saveConfig() {
-  if (quotaEditor.value?.error) return tell(quotaEditor.value.error);
   cfg.value.keywords = keyword.value.split(/[,，\n]/);
   await api("/settings", cfg.value, "PUT");
   await Promise.all([loadSettings(), loadTopics()]);
@@ -432,11 +468,11 @@ async function importM() {
               <p class="muted">
                 {{
                   [
-                    `每轮精选最多 ${pickLimit} 个选题，当前${pickMode === "heat" ? "按热度排序" : "按类型配额"}。可在工作台设置中调整。`,
+                    "每个来源最多采集 10 条，合并去重后全部保存。每页条数只影响显示。",
                     "管理本地稿件、修订历史和微信草稿同步状态。",
                     "记录免费额度和使用条件，关注官方页面变化。",
                     "用文章编号录入后台数据，比较已发布内容的表现。",
-                    "查看各来源的采集数量、失败原因和运行时间。",
+                    collectionHint,
                     "配置订阅渠道、搜索词和创作偏好。",
                   ][active]
                 }}
@@ -467,7 +503,7 @@ async function importM() {
             <article
               v-for="(s, i) in [
                 ['累计线索', total, Layers],
-                ['本轮精选', topics.length, Activity],
+                ['本轮选题', batchTopics.length, Activity],
                 [
                   '已收藏',
                   marked.filter((x) => x.mark === 'saved').length,
@@ -486,7 +522,7 @@ async function importM() {
           <div class="toolbar row wrap">
             <div class="switch">
               <button
-                v-for="t in ['推荐', '已收藏', '已忽略']"
+                v-for="t in ['本轮全部', '推荐', '已收藏', '已忽略']"
                 :class="{ on: list === t }"
                 @click="list = t"
               >
@@ -509,7 +545,26 @@ async function importM() {
             </select>
           </div>
           <div class="split">
-            <section class="panel topiclist">
+            <section class="panel topiclist" ref="topicList">
+              <div class="page-options row wrap">
+                <div
+                  class="page-size row"
+                  role="radiogroup"
+                  aria-label="每页显示条数"
+                >
+                  <span>每页显示</span>
+                  <label v-for="size in pageSizes" :key="size">
+                    <input
+                      type="radio"
+                      name="topic-page-size"
+                      v-model="pageSize"
+                      :value="size"
+                    />
+                    {{ size || "全部" }}
+                  </label>
+                </div>
+                <small aria-live="polite">共 {{ rows.length }} 条</small>
+              </div>
               <div class="cats">
                 <button
                   v-for="s in ['全部', ...categories]"
@@ -520,7 +575,7 @@ async function importM() {
                 </button>
               </div>
               <article
-                v-for="t in rows.slice(0, limit)"
+                v-for="(t, index) in visibleRows"
                 :key="t.id"
                 class="topic"
                 tabindex="0"
@@ -529,9 +584,11 @@ async function importM() {
                 @click="selected = t.id"
               >
                 <div class="row meta wrap">
-                  <b class="rank" v-if="list === '推荐'">{{
-                    String(t.rank).padStart(2, "0")
-                  }}</b>
+                  <b
+                    class="rank"
+                    v-if="list === '本轮全部' || list === '推荐'"
+                    >{{ String(offset + index + 1).padStart(2, "0") }}</b
+                  >
                   <span
                     class="tag"
                     :class="'tag' + pickCats.indexOf(t.category)"
@@ -612,13 +669,24 @@ async function importM() {
                   立即采集
                 </button>
               </div>
-              <button
-                class="more"
-                v-if="rows.length > limit"
-                @click="limit += 20"
+              <div
+                v-if="pageCount > 1"
+                class="pagination row"
+                aria-label="选题分页"
               >
-                加载更多 · 共 {{ rows.length }} 个选题
-              </button>
+                <button :disabled="page === 1" @click="changePage(page - 1)">
+                  上一页
+                </button>
+                <span aria-live="polite"
+                  >第 {{ page }} / {{ pageCount }} 页</span
+                >
+                <button
+                  :disabled="page === pageCount"
+                  @click="changePage(page + 1)"
+                >
+                  下一页
+                </button>
+              </div>
             </section>
             <aside v-if="picked" class="stack side">
               <section class="panel pad stack">
@@ -837,10 +905,12 @@ async function importM() {
               · {{ r.result.filter((x: any) => x.error).length }} 项异常
             </summary>
             <div class="row log" v-for="v in r.result">
-              <b>{{ v.source }}</b><small>{{ v.keyword }}</small
-              ><span class="grow"></span
-              ><span v-if="v.error" class="issue">{{ v.error }}</span
-              ><span v-else-if="social.includes(v.source) && !v.count"
+              <b>{{ v.source }}</b>
+              <small class="log-info">{{
+                [v.ranking, v.keyword].filter(Boolean).join(" · ")
+              }}</small>
+              <span v-if="v.error" class="issue">{{ v.error }}</span><span
+                v-else-if="social.includes(v.source) && !v.count"
                 >暂无匹配结果</span
               >
               <span v-else>{{ v.count }} 条 · 新增 {{ v.added }}</span>
@@ -868,19 +938,22 @@ async function importM() {
           </section>
           <div class="split">
             <div class="stack">
-              <QuotaSettings
-                v-if="cfg.quotas"
-                ref="quotaEditor"
-                v-model="cfg.quotas"
-                v-model:mode="cfg.pick_mode"
-                v-model:limit="cfg.pick_limit"
-                :groups="quotaGroups"
-              />
-              <section v-else class="panel pad">
-                重启工作台服务后即可设置选题规则。
+              <section class="panel pad stack">
+                <h3>推荐排序</h3>
+                <label class="row">
+                  <span class="grow">推荐选题的默认顺序</span>
+                  <select v-model="cfg.pick_mode">
+                    <option value="score">综合评分</option>
+                    <option value="heat">按热度排序</option>
+                  </select>
+                </label>
+                <small
+                  >排序只影响“推荐”列表。所有合并后的选题都可在“本轮全部”中查看。</small
+                >
               </section>
               <section class="panel pad stack">
                 <h3>订阅来源</h3>
+                <small>{{ collectionHint }}</small>
                 <label
                   class="row log"
                   v-for="(u, n) in { ...feeds, ...cfg.extra }"

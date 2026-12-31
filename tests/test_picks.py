@@ -22,15 +22,15 @@ def test_rank_batch_and_marks(client, monkeypatch):
         for i in range(1, 25)
     ]
     rows = ingest(client, monkeypatch, records)
-    assert len(rows) == 20
-    assert [t["rank"] for t in rows] == list(range(1, 21))
+    assert len(rows) == 24
+    assert [t["rank"] for t in rows] == list(range(1, 25))
     scores = [t["score"] for t in rows]
     assert scores == sorted(scores, reverse=True) and scores[0] <= 100
     saved, ignored = rows[0]["id"], rows[1]["id"]
     client.put(f"/api/topics/{saved}?mark=saved")
     client.put(f"/api/topics/{ignored}?mark=ignored")
     result = shortlist(client)
-    assert len(result["rows"]) == 20 and ignored not in [t["id"] for t in result["rows"]]
+    assert len(result["rows"]) == 23 and ignored not in [t["id"] for t in result["rows"]]
     assert {t["id"] for t in result["marked"]} == {saved, ignored}
     # A repeated observation belongs to the new batch even when nothing is inserted.
     next_rows = ingest(client, monkeypatch, records[:1])
@@ -41,7 +41,7 @@ def test_rank_batch_and_marks(client, monkeypatch):
     assert len(shortlist(client)["marked"]) == 2
 
 
-def test_shortlist_reserves_minimums_before_filling_by_score(client, monkeypatch):
+def test_shortlist_keeps_all_eligible_topics_by_score(client, monkeypatch):
     records = [
         sources.record("IT之家", f"实用工具 {i} 批量转换图片", f"https://example.org/tool/{i}", heat=50000)
         for i in range(22)
@@ -63,11 +63,11 @@ def test_shortlist_reserves_minimums_before_filling_by_score(client, monkeypatch
         sources.record("IT之家", t, f"https://example.org/news/{i}") for i, t in enumerate(titles)
     )
     rows = ingest(client, monkeypatch, records)
-    assert len(rows) == 20
+    assert len(rows) == 32
     assert Counter(t["category"] for t in rows) == {
-        "实用软件": 11,
+        "实用软件": 22,
         "AI 硬件": 2,
-        "GitHub 项目": 2,
+        "GitHub 项目": 3,
         "AI 资讯": 1,
         "免费 AI 资讯": 1,
         "免费 VPS": 1,
@@ -78,7 +78,7 @@ def test_shortlist_reserves_minimums_before_filling_by_score(client, monkeypatch
     assert all(len(t["plan"]) == 3 for t in rows)
 
 
-def test_shortlist_caps_and_shortages(client, monkeypatch):
+def test_shortlist_has_no_category_caps(client, monkeypatch):
     records = []
     for i in range(8):
         name = "Skill" if i % 2 else "CLI"
@@ -100,10 +100,10 @@ def test_shortlist_caps_and_shortages(client, monkeypatch):
             ]
         )
     rows = ingest(client, monkeypatch, records)
-    assert len(rows) == 15
-    assert sum(t["items"][0]["source"] == "GitHub" for t in rows) == 5
-    assert sum(t["category"] == "AI 资讯" for t in rows) == 5
-    assert sum(t["category"] == "免费 AI 资讯" for t in rows) == 5
+    assert len(rows) == 24
+    assert sum(t["items"][0]["source"] == "GitHub" for t in rows) == 8
+    assert sum(t["category"] == "AI 资讯" for t in rows) == 8
+    assert sum(t["category"] == "免费 AI 资讯" for t in rows) == 8
     paid = [
         sources.record("IT之家", f"VPS 套餐 {i} 月付 10元", f"https://example.org/vps/{i}")
         for i in range(3)
@@ -112,99 +112,45 @@ def test_shortlist_caps_and_shortages(client, monkeypatch):
     assert [t["category"] for t in rows] == ["收费 VPS"] * 3
 
 
-def test_edit_quotas_reranks_the_same_batch_and_persists(client, monkeypatch):
-    # A settings record from before quotas were configurable keeps the defaults.
-    db.put("settings", {"scheduled": False})
-    settings = client.get("/api/settings").json()
-    cfg = settings["config"]
-    assert cfg["pick_limit"] == 20 and cfg["pick_mode"] == "quota"
-    assert len(cfg["quotas"]) == 6 and "实用软件" in settings["quota_groups"]
-    items = [
-        sources.record("IT之家", f"工具 {i} 批量转换文件", f"https://example.org/tool/{i}", heat=50000)
-        for i in range(22)
-    ] + [
-        sources.record("IT之家", f"AI 资讯 {i} 新版本发布", f"https://example.org/news/{i}")
-        for i in range(6)
-    ]
-    rows = ingest(client, monkeypatch, items)
-    assert sum(t["category"] == "AI 资讯" for t in rows) == 1
-    news = next(q for q in cfg["quotas"] if q["group"] == "AI 资讯")
-    news.update(minimum=3, maximum=3)
-    cfg["quotas"].append({"group": "实用软件", "minimum": 0, "maximum": 8})
-    assert client.put("/api/settings", json=cfg).is_success
-    assert client.get("/api/settings").json()["config"] == cfg
-    assert Counter(t["category"] for t in shortlist(client)["rows"]) == {"AI 资讯": 3, "实用软件": 8}
-    cfg["quotas"].pop()
-    assert client.put("/api/settings", json=cfg).is_success
-    assert Counter(t["category"] for t in shortlist(client)["rows"]) == {"AI 资讯": 3, "实用软件": 17}
-    cfg["quotas"] = []
-    assert client.put("/api/settings", json=cfg).is_success
-    assert sources.config().quotas == []
-    assert Counter(t["category"] for t in ingest(client, monkeypatch, items)) == {"实用软件": 20}
-
-
-def test_pick_limit_reranks_current_and_future_batches(client, monkeypatch):
-    items = [
-        sources.record("IT之家", f"AI 芯片 {i} 发布", f"https://example.org/chip/{i}") for i in range(26)
-    ]
-    assert len(ingest(client, monkeypatch, items)) == 20
+def test_legacy_limits_ignored_and_heat_order_preserved(client, monkeypatch):
+    db.put(
+        "settings",
+        {
+            "pick_mode": "quota",
+            "pick_limit": 1,
+            "quotas": [{"group": "AI 资讯", "minimum": 0, "maximum": 0}],
+            "scheduled": False,
+        },
+    )
     cfg = client.get("/api/settings").json()["config"]
-    for limit in (12, 25):
-        cfg["pick_limit"] = limit
-        assert client.put("/api/settings", json=cfg).is_success
-        assert client.get("/api/settings").json()["config"]["pick_limit"] == limit
-        assert [t["rank"] for t in shortlist(client)["rows"]] == list(range(1, limit + 1))
-        assert len(ingest(client, monkeypatch, items)) == limit
-    cfg.update(pick_limit=1, quotas=[])
-    assert client.put("/api/settings", json=cfg).is_success
-    assert len(shortlist(client)["rows"]) == 1
-
-
-def test_heat_mode_selects_from_whole_batch_and_keeps_quotas(client, monkeypatch):
+    assert "pick_limit" not in cfg and "quotas" not in cfg
+    assert cfg["pick_mode"] == "score" and not cfg["scheduled"]
     items = [
-        sources.record("IT之家", "AI 资讯 1 发布", "https://example.org/1", heat=1000),
-        sources.record("IT之家", "AI 资讯 2 发布", "https://example.org/2", heat=100),
-        sources.record("IT之家", "免费 VPS 申请流程", "https://example.org/3", heat=10),
+        sources.record("IT之家", f"AI 资讯 {i} 发布", f"https://example.org/{i}", heat=10**i)
+        for i in range(1, 4)
     ]
-    cfg = client.get("/api/settings").json()["config"]
-    cfg["pick_limit"] = 2
-    cfg["quotas"] = [
-        {"group": "VPS", "minimum": 1, "maximum": None},
-        {"group": "AI 资讯", "minimum": 0, "maximum": 1},
-    ]
-    assert client.put("/api/settings", json=cfg).is_success
-    original = ingest(client, monkeypatch, items)
-    assert {t["category"] for t in original} == {"免费 VPS", "AI 资讯"}
+    assert len(ingest(client, monkeypatch, items)) == 3
     assert client.put("/api/settings", json=dict(cfg, pick_mode="heat")).is_success
-    hot = shortlist(client)["rows"]
-    assert [t["detail"]["热度"] for t in hot] == [15, 10]
-    assert [t["category"] for t in hot] == ["AI 资讯", "AI 资讯"]
-    assert [t["id"] for t in ingest(client, monkeypatch, items)] == [t["id"] for t in hot]
-    saved = client.get("/api/settings").json()["config"]
-    assert saved["pick_mode"] == "heat" and saved["quotas"] == cfg["quotas"]
-    saved["pick_mode"] = "quota"
-    assert client.put("/api/settings", json=saved).is_success
-    assert [t["id"] for t in shortlist(client)["rows"]] == [t["id"] for t in original]
-
-
-def test_invalid_quotas_do_not_replace_saved_rules(client):
-    cfg = client.get("/api/settings").json()["config"]
+    assert [t["detail"]["热度"] for t in shortlist(client)["rows"]] == [15, 10, 5]
     assert client.put("/api/settings", json=dict(cfg, pick_mode="other")).status_code == 422
-    for limit in (0, -1, 1.5, True, "12", 8):
-        assert client.put("/api/settings", json=dict(cfg, pick_limit=limit)).status_code == 422
-    assert client.put("/api/settings", json={"pick_limit": 8}).status_code == 422
-    rule = {"group": "GitHub", "minimum": 2, "maximum": 5}
-    for invalid in (
-        [rule, rule],
-        [dict(rule, group="未知分类")],
-        [dict(rule, minimum=-1)],
-        [dict(rule, maximum=21)],
-        [dict(rule, minimum=2.5)],
-        [dict(rule, maximum=1)],
-        [rule, {"group": "VPS", "minimum": 19, "maximum": 20}],
-    ):
-        assert client.put("/api/settings", json=dict(cfg, quotas=invalid)).status_code == 422
-    assert client.get("/api/settings").json()["config"] == cfg
+    assert sources.config().pick_mode == "heat"
+
+
+def test_complete_batch_includes_non_recommended_and_groups_sources(client, monkeypatch):
+    records = [
+        sources.record("V2EX", "社区讨论", "https://example.org/same"),
+        sources.record("IT之家", "另一条来源", "https://example.org/same"),
+        sources.record("IT之家", "AI 芯片上市", "https://example.org/chip"),
+    ]
+    ingest(client, monkeypatch, records)
+    result = shortlist(client)
+    assert len(result["rows"]) == 1
+    [other] = result["remaining"]
+    assert len(other["items"]) == 2 and "score" in other
+    assert {x["source"] for x in other["items"]} == {"IT之家", "V2EX"}
+    assert not ingest(client, monkeypatch, records[:1])
+    assert [r["id"] for r in shortlist(client)["remaining"]] == [other["id"]]
+    assert shortlist(client)["total"] == 3
 
 
 def test_hardware_is_separate_from_news_and_free_offers(client, monkeypatch):
@@ -238,6 +184,7 @@ def test_practical_filter(client):
     jobs.store_items(items)
     result = shortlist(client)
     assert {t["title"] for t in result["rows"]} == set(titles[:5])
+    assert len(result["remaining"]) + len(result["rows"]) == len(items)
     assert {t["category"] for t in result["rows"]} == {
         "免费 VPS",
         "实战教程",
@@ -272,7 +219,7 @@ def test_project_activity_and_duplicates(client, monkeypatch):
     )
     records = [first, repo("group/movie", 60), old]
     rows = ingest(client, monkeypatch, records)
-    assert len(rows) == 2
+    assert len(rows) == 3
     assert all(t["growth"] is None and not t["hot"] for t in rows)
     assert any("把文档转换为 Markdown" in t["headline"] for t in rows)
     assert any("翻译视频字幕" in t["headline"] for t in rows)

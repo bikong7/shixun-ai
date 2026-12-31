@@ -98,7 +98,7 @@ def topics(shortlist: bool = False):
         where = (
             "WHERE mark != '' OR id IN (SELECT value FROM json_each(?))"
             if batch is not None
-            else "ORDER BY mark='saved' DESC,newest DESC LIMIT 1200"
+            else "ORDER BY mark='saved' DESC,newest DESC"
         )
         params = (db.dump(batch),) if batch is not None else ()
         groups = {
@@ -117,17 +117,23 @@ def topics(shortlist: bool = False):
         for i, t in groups.items()
         if t["items"] and (t["mark"] or not sources.NOISE.search(t["title"]))
     }
+    current = set(batch) if batch is not None else None
+    if shortlist:
+        ids = picks.select(groups.values(), current, activity)
+    remaining = []
     for t in groups.values():
-        if shortlist and not t["mark"]:
+        if "rank" in t:
             continue
         cat = category(next((i for i in t["items"] if i["title"] == t["title"]), t["items"][0]))
         detail = rate(t["items"], cat)
         t.update(category=cat, score=sum(detail.values()), detail=detail)
+        if shortlist and t["mark"] != "ignored" and (current is None or t["id"] in current):
+            remaining.append(t)
     if shortlist:
-        ids = picks.select(groups.values(), set(batch) if batch is not None else None, activity)
         return {
             "total": total,
             "rows": [groups[i] for i in ids],
+            "remaining": remaining,
             "marked": [t for t in groups.values() if t["mark"]],
         }
     return {

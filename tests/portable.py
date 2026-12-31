@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory() as path:
                     print("collected", data["total"], "topics", len(data["rows"]), flush=True)
                     assert data["total"] and data["rows"]
                     short = c.get("topics?shortlist=true").json()["rows"]
-                    assert 0 < len(short) <= cfg["pick_limit"] and all(len(t["plan"]) == 3 for t in short)
+                    assert 0 < len(short) <= data["total"] and all(len(t["plan"]) == 3 for t in short)
                     print("selected", len(short), flush=True)
                     a = {"title": "持久化验证", "text": "一篇测试文章"}
                     assert c.post("articles", json=a).json()["version"] == 1

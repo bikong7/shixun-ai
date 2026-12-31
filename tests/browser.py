@@ -127,6 +127,10 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
             sources.record("IT之家", "端侧 AI 芯片发布", "https://example.org/chip"),
             sources.record("IT之家", "新一代 AI 眼镜实测", "https://example.org/glasses"),
             *[
+                sources.record("V2EX", f"社区讨论 {i}", f"https://example.org/community/{i}", published=1)
+                for i in range(8)
+            ],
+            *[
                 sources.record(
                     "IT之家", f"软件 {i} 批量转换文件", f"https://example.org/{i}", published=db.now()
                 )
@@ -163,7 +167,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
             assert saved["article"]["text"] == original["text"]
             assert original["verified"] and "作者手动修改" in edited["text"]
             cfg = client.get("settings").json()["config"]
-            assert not cfg["scheduled"] and cfg["pick_limit"] == 24
+            assert not cfg["scheduled"] and "pick_limit" not in cfg and "quotas" not in cfg
             print("process restart, encrypted model config, settings and all three versions OK", flush=True)
         assert [p["mode"] for p in model.prompts] == ["draft", "polish", "polish"]
         draft, polish, failed = model.prompts
